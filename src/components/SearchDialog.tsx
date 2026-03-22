@@ -1,10 +1,16 @@
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { Loader2Icon, MessageSquareIcon, SearchIcon } from "lucide-react";
+import {
+  BookmarkIcon,
+  Loader2Icon,
+  MessageSquareIcon,
+  SearchIcon,
+} from "lucide-react";
 import {
   type KeyboardEvent,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -13,6 +19,41 @@ import { searchQuery } from "../lib/api/queries";
 import { formatLocaleDate } from "../lib/date/formatLocaleDate";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
 import { Input } from "./ui/input";
+
+type TextSegment = { text: string; highlight: boolean; key: string };
+
+/** Split `text` by `query` (case-insensitive) into segments for highlighting. */
+function splitHighlight(text: string, query: string): TextSegment[] {
+  if (!query.trim()) return [{ text, highlight: false, key: "0" }];
+  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const parts = text.split(new RegExp(`(${escaped})`, "gi"));
+  return parts.map((part, i) => ({
+    text: part,
+    highlight: part.toLowerCase() === query.toLowerCase(),
+    key: `${i}:${part}`,
+  }));
+}
+
+/** Render text with matched query terms highlighted. */
+function HighlightedText({ text, query }: { text: string; query: string }) {
+  const segments = splitHighlight(text, query);
+  return (
+    <>
+      {segments.map((seg) =>
+        seg.highlight ? (
+          <mark
+            key={seg.key}
+            className="bg-yellow-200 dark:bg-yellow-500/40 text-foreground rounded-sm px-0.5"
+          >
+            {seg.text}
+          </mark>
+        ) : (
+          <span key={seg.key}>{seg.text}</span>
+        ),
+      )}
+    </>
+  );
+}
 
 type SearchDialogProps = {
   open: boolean;
@@ -56,7 +97,16 @@ export function SearchDialog({
     enabled: debouncedQuery.length >= 2,
   });
 
-  const results = data?.results ?? [];
+  const rawResults = data?.results ?? [];
+
+  // Title matches always come before content matches
+  const results = useMemo(
+    () => [
+      ...rawResults.filter((r) => r.type === "title"),
+      ...rawResults.filter((r) => r.type !== "title"),
+    ],
+    [rawResults],
+  );
 
   // Reset selection when query changes
   // biome-ignore lint/correctness/useExhaustiveDependencies: intentional re-run on query change
@@ -162,25 +212,57 @@ export function SearchDialog({
                   onMouseEnter={() => setSelectedIndex(index)}
                 >
                   <div className="flex items-start gap-3">
-                    <MessageSquareIcon className="size-4 mt-0.5 shrink-0 text-muted-foreground" />
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2 mb-1">
-                        <span className="text-xs font-medium text-muted-foreground">
+                    {result.type === "title" ? (
+                      <BookmarkIcon className="size-4 mt-1 shrink-0 text-primary" />
+                    ) : (
+                      <MessageSquareIcon className="size-4 mt-1 shrink-0 text-muted-foreground" />
+                    )}
+                    <div className="flex-1 min-w-0 space-y-0.5">
+                      {/* Line 1: session title + type badge + project name */}
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`text-sm font-medium truncate flex-1 min-w-0 ${
+                            result.type === "title"
+                              ? "text-foreground"
+                              : "text-foreground/90"
+                          }`}
+                        >
+                          <HighlightedText
+                            text={result.sessionTitle || result.snippet}
+                            query={debouncedQuery}
+                          />
+                        </span>
+                        {result.type === "title" ? (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-primary/10 text-primary font-medium shrink-0">
+                            标题
+                          </span>
+                        ) : (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium shrink-0">
+                            {result.type === "user" ? "You" : "Claude"}
+                          </span>
+                        )}
+                        <span className="text-[10px] text-muted-foreground shrink-0">
                           {result.projectName}
                         </span>
-                        <span className="text-xs text-muted-foreground">
-                          {result.type === "user" ? "You" : "Claude"}
-                        </span>
                       </div>
-                      <p className="text-sm line-clamp-2 break-words">
-                        {result.snippet}
-                      </p>
-                      <p className="text-xs text-muted-foreground mt-1">
-                        {formatLocaleDate(result.timestamp, {
-                          locale: config.locale,
-                          target: "time",
-                        })}
-                      </p>
+                      {/* Line 2: content snippet (hidden for title-only matches) */}
+                      {result.type !== "title" && (
+                        <p className="text-xs line-clamp-2 break-words text-muted-foreground leading-relaxed">
+                          <HighlightedText
+                            text={result.snippet}
+                            query={debouncedQuery}
+                          />
+                        </p>
+                      )}
+                      {/* Line 3: timestamp */}
+                      {result.timestamp && result.type !== "title" && (
+                        <p className="text-[10px] text-muted-foreground/70">
+                          {formatLocaleDate(result.timestamp, {
+                            locale: config.locale,
+                            target: "time",
+                          })}
+                        </p>
+                      )}
                     </div>
                   </div>
                 </button>

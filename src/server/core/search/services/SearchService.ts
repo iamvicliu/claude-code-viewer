@@ -13,8 +13,9 @@ export type SearchResult = {
   projectId: string;
   projectName: string;
   sessionId: string;
+  sessionTitle: string;
   conversationIndex: number;
-  type: "user" | "assistant";
+  type: "user" | "assistant" | "title";
   snippet: string;
   timestamp: string;
   score: number;
@@ -25,8 +26,9 @@ type SearchDocument = {
   projectId: string;
   projectName: string;
   sessionId: string;
+  sessionTitle: string;
   conversationIndex: number;
-  type: "user" | "assistant";
+  type: "user" | "assistant" | "title";
   text: string;
   timestamp: string;
 };
@@ -105,6 +107,39 @@ const LayerImpl = Effect.gen(function* () {
                 const conversations = parseJsonl(content);
                 const documents: SearchDocument[] = [];
 
+                // First pass: extract session title (last custom-title wins, fallback to first user message)
+                let sessionTitle = "";
+                let firstUserMessage = "";
+                for (const conversation of conversations) {
+                  if (conversation === undefined) continue;
+                  if (conversation.type === "custom-title") {
+                    sessionTitle = conversation.customTitle;
+                  } else if (
+                    conversation.type === "user" &&
+                    firstUserMessage === ""
+                  ) {
+                    const text = extractSearchableText(conversation);
+                    if (text) firstUserMessage = text.slice(0, 80);
+                  }
+                }
+                if (!sessionTitle) sessionTitle = firstUserMessage;
+
+                // Add a title document so the session title is searchable
+                if (sessionTitle.length >= 2) {
+                  documents.push({
+                    id: `${sessionId}:title`,
+                    projectId,
+                    projectName,
+                    sessionId,
+                    sessionTitle,
+                    conversationIndex: -1,
+                    type: "title",
+                    text: sessionTitle,
+                    timestamp: "",
+                  });
+                }
+
+                // Second pass: index user and assistant content
                 for (let i = 0; i < conversations.length; i++) {
                   const conversation = conversations[i];
                   if (conversation === undefined) continue;
@@ -133,6 +168,7 @@ const LayerImpl = Effect.gen(function* () {
                     projectId,
                     projectName,
                     sessionId,
+                    sessionTitle,
                     conversationIndex: i,
                     type: conversation.type,
                     text,
@@ -191,20 +227,32 @@ const LayerImpl = Effect.gen(function* () {
 
       const { index: miniSearch, documents } = yield* getIndex();
 
-      const searchResults = miniSearch.search(query).slice(0, limit * 2); // fetch extra to account for filtering
+      // Fetch generously so title docs aren't cut off before boosting
+      const searchResults = miniSearch.search(query).slice(0, limit * 5);
 
-      const results: SearchResult[] = [];
+      // Apply score boosts then re-sort so title matches always rank highest
+      type ScoredResult = { doc: SearchDocument; score: number };
+      const boosted: ScoredResult[] = [];
       for (const result of searchResults) {
-        if (results.length >= limit) break;
-
         const doc = documents.get(String(result.id));
         if (!doc) continue;
-
-        // Filter by projectId if provided
         if (projectId && doc.projectId !== projectId) continue;
 
-        // Minor boost for user messages (your prompts)
-        const score = doc.type === "user" ? result.score * 1.2 : result.score;
+        let score: number;
+        if (doc.type === "title") {
+          score = result.score * 3;
+        } else if (doc.type === "user") {
+          score = result.score * 1.2;
+        } else {
+          score = result.score;
+        }
+        boosted.push({ doc, score });
+      }
+      boosted.sort((a, b) => b.score - a.score);
+
+      const results: SearchResult[] = [];
+      for (const { doc, score } of boosted) {
+        if (results.length >= limit) break;
 
         const snippetLength = 150;
         const text = doc.text;
@@ -230,6 +278,7 @@ const LayerImpl = Effect.gen(function* () {
           projectId: doc.projectId,
           projectName: doc.projectName,
           sessionId: doc.sessionId,
+          sessionTitle: doc.sessionTitle,
           conversationIndex: doc.conversationIndex,
           type: doc.type,
           snippet,
